@@ -89,6 +89,16 @@ func BenchmarkEmitMixedRouting(b *testing.B) {
 	}
 }
 
+func BenchmarkMatchParts(b *testing.B) {
+	pattern := []string{"a", "**", "b", "**", "c", "**", "z"}
+	subject := []string{"a", "x1", "x2", "b", "y1", "y2", "c", "z1", "z2", "z"}
+	for b.Loop() {
+		if !matchParts(pattern, subject, 0, 0) {
+			b.Fatal("pattern should match subject")
+		}
+	}
+}
+
 func BenchmarkEmitConcurrent(b *testing.B) {
 	e := New()
 	defer e.Close()

@@ -50,3 +50,39 @@ func TestReadmeGoVersionMatchesModule(t *testing.T) {
 		t.Fatalf("README.md missing %q", want)
 	}
 }
+
+func TestAgentsIsClaudeSymlink(t *testing.T) {
+	t.Parallel()
+
+	info, err := os.Lstat("AGENTS.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("AGENTS.md must be a symlink to CLAUDE.md")
+	}
+
+	target, err := os.Readlink("AGENTS.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target != "CLAUDE.md" {
+		t.Fatalf("AGENTS.md symlink target = %q, want CLAUDE.md", target)
+	}
+}
+
+func TestTaskfileModulesIncludeRootAndPool(t *testing.T) {
+	t.Parallel()
+
+	data, err := os.ReadFile("Taskfile.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(data)
+	if !strings.Contains(text, "MODULES:") {
+		t.Fatal("Taskfile.yml missing MODULES definition")
+	}
+	if !strings.Contains(text, "printf '. ./pool\\n'") {
+		t.Fatal("Taskfile.yml MODULES must include root and ./pool")
+	}
+}

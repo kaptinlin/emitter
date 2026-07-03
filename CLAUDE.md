@@ -39,7 +39,6 @@ emitter/
 ├── listener.go           # Listener type, WithPriority, Once
 ├── subscription.go       # Subscription handle (idempotent Cancel)
 ├── priority.go           # Priority is plain int + Lowest..Highest sentinels
-├── options.go            # Option (forward extension; no fields today)
 ├── errors.go             # sentinels + PanicError
 ├── utils.go              # EBNF validation + matchParts
 ├── typed.go              # generic helpers Subscribe[T] / Publish[T]
@@ -103,7 +102,7 @@ emitter/
 - No exposing internal types: `bucket`, `event`, `wildEntry`, `listenerItem`, and the concrete `subscription` struct are private and stay private.
 - No runtime setters on `Emitter` (`SetPool`, `SetErrorHandler`, etc.) — they race with `Emit`.
 - No third-party imports in the **root** module. Pool's `alitto/pond` lives only inside `pool/`.
-- No leaking `pool/`'s engine: `Pool`, `New`, `Submit`, `Close`, `ErrPoolFull` are the entire surface.
+- No leaking `pool/`'s engine: `Pool`, `New`, `Submit`, `Close`, `Option`, `WithLogger`, `ErrPoolFull`, and `ErrPoolClosed` are the entire surface.
 - No working around dependency bugs — if a dependency is wrong, report it in `reports/` instead of reimplementing it inline.
 - No feature creep beyond exact topics, wildcards, priorities, optional pool, panic recovery, and typed helpers.
 - No breaking the `AGENTS.md -> CLAUDE.md` symlink.
@@ -119,11 +118,11 @@ When you hit a bug or limitation in a dependency library:
 
 ## Error Handling
 
-- Sentinels: `ErrEmitterClosed`, `ErrInvalidTopicName`, `ErrNilListener`, `ErrListenerPanic`, `ErrPayloadType`. The pool module adds `pool.ErrPoolFull`.
+- Sentinels: `ErrEmitterClosed`, `ErrInvalidTopicName`, `ErrNilListener`, `ErrNilContext`, `ErrListenerPanic`, `ErrPayloadType`. The pool module adds `pool.ErrPoolFull` and `pool.ErrPoolClosed`.
 - Listener panics are wrapped in `*PanicError`. Match with `errors.Is(err, ErrListenerPanic)`. If the panic value is itself an `error`, it appears in the unwrap chain too — match with `errors.Is(err, originalCause)`.
 - `Emit` returns `errors.Join(...)` of all listener errors. Use `errors.Is` / `errors.AsType` to inspect typed errors.
 - Cancelling `ctx` mid-dispatch surfaces `ctx.Err()` in the joined result and skips remaining listeners.
-- `Subscribe[T]` returns `ErrPayloadType` (joined into the emit result) when the published payload's dynamic type does not match `T`. The typed listener is not invoked in that case.
+- `Subscribe[T]` returns `ErrPayloadType` (joined into the emit result) when the published payload's dynamic type does not match `T`. The typed listener is not invoked in that case, and a mismatch does not consume `Once()`.
 
 ## Testing
 
@@ -146,7 +145,9 @@ When you hit a bug or limitation in a dependency library:
 
 ## SPECS Index
 
-This repository does not maintain a top-level `SPECS/` directory.
+| Spec | Owns |
+|------|------|
+| [SPECS/20-api-specs.md](SPECS/20-api-specs.md) | Public API, dispatch, error, typed helper, pool, and matcher contracts. |
 
 ## Agent Skills
 

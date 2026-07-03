@@ -12,16 +12,24 @@
 //	defer p.Close()
 //
 //	if err := p.Submit(ctx, e, "user.created", payload); err != nil {
-//	    if errors.Is(err, pool.ErrPoolFull) { /* shed load */ }
+//	    switch {
+//	    case errors.Is(err, pool.ErrPoolClosed):
+//	        return err
+//	    case errors.Is(err, pool.ErrPoolFull):
+//	        /* shed load */
+//	    }
 //	}
 //
-// Listener errors are logged via [log/slog]; there is no error hook.
+// Listener errors are logged via [log/slog]. Use [WithLogger] to configure the
+// logger for one Pool.
 package pool
 
 import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync"
+	"sync/atomic"
 
 	"github.com/alitto/pond"
 
@@ -32,40 +40,85 @@ import (
 // and the submission cannot be accepted without blocking.
 var ErrPoolFull = errors.New("emitter/pool: queue full")
 
+// ErrPoolClosed is returned by [Pool.Submit] after [Pool.Close] has been called.
+var ErrPoolClosed = errors.New("emitter/pool: closed")
+
 // Pool is a bounded asynchronous dispatcher over an [emitter.Emitter].
 // Concurrency is capped at maxWorkers and pending tasks at maxQueue;
 // once both are exhausted, [Pool.Submit] returns [ErrPoolFull].
 //
 // The zero value of Pool is not usable; always construct via [New].
 type Pool struct {
-	p *pond.WorkerPool
+	p        *pond.WorkerPool
+	logger   *slog.Logger
+	closed   atomic.Bool
+	stopOnce sync.Once
+}
+
+// Option configures a [Pool] at construction.
+type Option func(*options)
+
+type options struct {
+	logger *slog.Logger
+}
+
+// WithLogger sets the logger used for asynchronous listener errors.
+// Passing nil keeps the default logger.
+func WithLogger(logger *slog.Logger) Option {
+	return func(o *options) {
+		if logger != nil {
+			o.logger = logger
+		}
+	}
 }
 
 // New constructs a Pool. maxWorkers caps concurrent dispatch goroutines;
 // maxQueue caps pending submissions. Values less than 1 are clamped to 1.
-func New(maxWorkers, maxQueue int) *Pool {
+func New(maxWorkers, maxQueue int, opts ...Option) *Pool {
 	maxWorkers = max(maxWorkers, 1)
 	maxQueue = max(maxQueue, 1)
-	return &Pool{p: pond.New(maxWorkers, maxQueue, pond.Strategy(pond.Eager()))}
+	cfg := &options{logger: slog.Default()}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(cfg)
+		}
+	}
+	return &Pool{
+		p:      pond.New(maxWorkers, maxQueue, pond.Strategy(pond.Eager())),
+		logger: cfg.logger,
+	}
 }
 
 // Submit schedules an asynchronous emit. Returns [ErrPoolFull] if the queue
-// has no room. Listener errors raised during dispatch are logged via slog at
-// error level with the topic and error attached; the submitter is not blocked
-// on listener completion.
+// has no room and [ErrPoolClosed] after Close. Listener errors raised during
+// dispatch are logged via slog at error level with the topic and error attached;
+// the submitter is not blocked on listener completion.
 func (pl *Pool) Submit(ctx context.Context, e *emitter.Emitter, topic string, payload any) error {
+	if ctx == nil {
+		return emitter.ErrNilContext
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if pl.closed.Load() {
+		return ErrPoolClosed
+	}
 	if !pl.p.TrySubmit(func() {
 		if err := e.Emit(ctx, topic, payload); err != nil {
-			slog.ErrorContext(ctx, "emitter/pool: emit failed", "topic", topic, "err", err)
+			pl.logger.ErrorContext(ctx, "emitter/pool: emit failed", "topic", topic, "err", err)
 		}
 	}) {
+		if pl.closed.Load() {
+			return ErrPoolClosed
+		}
 		return ErrPoolFull
 	}
 	return nil
 }
 
 // Close stops accepting submissions and waits for in-flight tasks to finish.
-// After Close, further [Pool.Submit] calls return [ErrPoolFull].
+// After Close, further [Pool.Submit] calls return [ErrPoolClosed].
 func (pl *Pool) Close() {
-	pl.p.StopAndWait()
+	pl.closed.Store(true)
+	pl.stopOnce.Do(pl.p.StopAndWait)
 }

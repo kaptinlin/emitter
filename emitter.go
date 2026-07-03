@@ -34,14 +34,8 @@ type wildEntry struct {
 	bucket  *bucket
 }
 
-// New constructs an Emitter. Options are reserved for future extension.
-func New(opts ...Option) *Emitter {
-	cfg := &config{}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(cfg)
-		}
-	}
+// New constructs an Emitter.
+func New() *Emitter {
 	return &Emitter{}
 }
 
@@ -96,11 +90,15 @@ func (e *Emitter) On(pattern string, listener Listener, opts ...ListenerOption) 
 // Emit dispatches payload to listeners registered on a pattern that matches topic.
 // Listeners run synchronously in priority order; their errors are joined.
 //
-// topic must be a literal name (no wildcards). Returns ErrEmitterClosed if
-// the emitter is closed and ErrInvalidTopicName for malformed names.
+// topic must be a literal name (no wildcards). Returns ErrNilContext for a nil
+// context, ErrEmitterClosed if the emitter is closed, and ErrInvalidTopicName
+// for malformed names.
 // If ctx is cancelled during dispatch, ctx.Err() is included in the joined result
 // and remaining listeners are skipped.
 func (e *Emitter) Emit(ctx context.Context, topic string, payload any) error {
+	if ctx == nil {
+		return ErrNilContext
+	}
 	if e.closed.Load() {
 		return ErrEmitterClosed
 	}

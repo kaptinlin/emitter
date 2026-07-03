@@ -38,10 +38,14 @@ func run() error {
 		wg.Add(1)
 		if err := p.Submit(context.Background(), e, "metric.cpu", i); err != nil {
 			wg.Done()
-			if errors.Is(err, pool.ErrPoolFull) {
+			switch {
+			case errors.Is(err, pool.ErrPoolFull):
 				continue // shed load — pool saturated
+			case errors.Is(err, pool.ErrPoolClosed):
+				return err
+			default:
+				return err
 			}
-			return err
 		}
 	}
 	wg.Wait()

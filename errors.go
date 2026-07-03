@@ -15,6 +15,9 @@ var (
 	// ErrNilListener is returned when On is called with a nil listener.
 	ErrNilListener = errors.New("emitter: nil listener")
 
+	// ErrNilContext is returned when Emit is called with a nil context.
+	ErrNilContext = errors.New("emitter: nil context")
+
 	// ErrListenerPanic marks an error that originates from a recovered listener panic.
 	// Use errors.Is(err, ErrListenerPanic) to detect it.
 	ErrListenerPanic = errors.New("emitter: listener panicked")

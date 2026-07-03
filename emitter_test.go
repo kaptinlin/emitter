@@ -59,6 +59,37 @@ func TestEmitterNoListener(t *testing.T) {
 	require.NoError(t, e.Emit(context.Background(), "missing", nil))
 }
 
+func TestEmitNilContextRejected(t *testing.T) {
+	t.Parallel()
+
+	t.Run("without listener", func(t *testing.T) {
+		t.Parallel()
+
+		e := New()
+		defer e.Close()
+
+		var ctx context.Context
+		require.ErrorIs(t, e.Emit(ctx, "evt", nil), ErrNilContext)
+	})
+
+	t.Run("with listener", func(t *testing.T) {
+		t.Parallel()
+
+		e := New()
+		defer e.Close()
+
+		var fired bool
+		mustOn(t, e, "evt", func(context.Context, Event) error {
+			fired = true
+			return nil
+		})
+
+		var ctx context.Context
+		require.ErrorIs(t, e.Emit(ctx, "evt", nil), ErrNilContext)
+		require.False(t, fired)
+	})
+}
+
 func TestOnNilListenerRejected(t *testing.T) {
 	t.Parallel()
 	e := New()
@@ -517,6 +548,100 @@ func TestCloseDuringEmitDoesNotInterruptSnapshot(t *testing.T) {
 	require.ErrorIs(t, e.Emit(context.Background(), "evt", nil), ErrEmitterClosed)
 }
 
+func TestRegisterDuringEmitAffectsNextSnapshot(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		pattern string
+		topic   string
+	}{
+		{name: "exact", pattern: "evt", topic: "evt"},
+		{name: "wildcard", pattern: "user.*", topic: "user.created"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			e := New()
+			defer e.Close()
+
+			var order []string
+			mustOn(t, e, tc.pattern, func(context.Context, Event) error {
+				order = append(order, "first")
+				mustOn(t, e, tc.pattern, func(context.Context, Event) error {
+					order = append(order, "late")
+					return nil
+				})
+				return nil
+			})
+			mustOn(t, e, tc.pattern, func(context.Context, Event) error {
+				order = append(order, "second")
+				return nil
+			})
+
+			require.NoError(t, e.Emit(context.Background(), tc.topic, nil))
+			if diff := cmp.Diff([]string{"first", "second"}, order); diff != "" {
+				t.Fatalf("first emit order mismatch (-want +got):\n%s", diff)
+			}
+
+			order = nil
+			require.NoError(t, e.Emit(context.Background(), tc.topic, nil))
+			if diff := cmp.Diff([]string{"first", "second", "late"}, order); diff != "" {
+				t.Fatalf("second emit order mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestCancelDuringEmitAffectsNextSnapshot(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		pattern string
+		topic   string
+	}{
+		{name: "exact", pattern: "evt", topic: "evt"},
+		{name: "wildcard", pattern: "user.*", topic: "user.created"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			e := New()
+			defer e.Close()
+
+			var (
+				order  []string
+				target Subscription
+			)
+			mustOn(t, e, tc.pattern, func(context.Context, Event) error {
+				order = append(order, "first")
+				target.Cancel()
+				return nil
+			})
+			target = mustOn(t, e, tc.pattern, func(context.Context, Event) error {
+				order = append(order, "target")
+				return nil
+			})
+
+			require.NoError(t, e.Emit(context.Background(), tc.topic, nil))
+			if diff := cmp.Diff([]string{"first", "target"}, order); diff != "" {
+				t.Fatalf("first emit order mismatch (-want +got):\n%s", diff)
+			}
+
+			order = nil
+			require.NoError(t, e.Emit(context.Background(), tc.topic, nil))
+			if diff := cmp.Diff([]string{"first"}, order); diff != "" {
+				t.Fatalf("second emit order mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestSubscriptionCancelRemovesListener(t *testing.T) {
 	t.Parallel()
 	e := New()
@@ -684,6 +809,40 @@ func TestOnceListenerRemovedAfterError(t *testing.T) {
 	require.ErrorIs(t, e.Emit(context.Background(), "evt", nil), wantErr)
 	require.NoError(t, e.Emit(context.Background(), "evt", nil))
 	require.Equal(t, int32(1), calls.Load())
+}
+
+func TestOnceListenerRemovedAfterPanic(t *testing.T) {
+	t.Parallel()
+	e := New()
+	defer e.Close()
+
+	var calls atomic.Int32
+	mustOn(t, e, "evt", func(context.Context, Event) error {
+		calls.Add(1)
+		panic("once failed")
+	}, Once())
+
+	require.ErrorIs(t, e.Emit(context.Background(), "evt", nil), ErrListenerPanic)
+	require.NoError(t, e.Emit(context.Background(), "evt", nil))
+	require.Equal(t, int32(1), calls.Load())
+}
+
+func TestOnceListenerDoesNotReenterItself(t *testing.T) {
+	t.Parallel()
+	e := New()
+	defer e.Close()
+
+	var calls int
+	mustOn(t, e, "evt", func(ctx context.Context, _ Event) error {
+		calls++
+		if calls == 1 {
+			return e.Emit(ctx, "evt", nil)
+		}
+		return nil
+	}, Once())
+
+	require.NoError(t, e.Emit(context.Background(), "evt", nil))
+	require.Equal(t, 1, calls)
 }
 
 func TestOnceWildcardFiresOnceAcrossMatchingTopics(t *testing.T) {

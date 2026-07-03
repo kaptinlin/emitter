@@ -155,3 +155,34 @@ func ExampleSubscribe() {
 	}
 	// Output: shipped: ord-7
 }
+
+// Type mismatches do not consume Once listeners.
+func ExampleSubscribe_onceMismatch() {
+	e := emitter.New()
+	defer e.Close()
+
+	var got int
+	if _, err := emitter.Subscribe(e, "evt",
+		func(_ context.Context, _ emitter.Event, payload int) error {
+			got = payload
+			return nil
+		}, emitter.Once()); err != nil {
+		fmt.Println(err)
+		return
+	}
+
+	err := emitter.Publish(context.Background(), e, "evt", "bad")
+	fmt.Println(errors.Is(err, emitter.ErrPayloadType))
+	fmt.Println(got)
+
+	if err := emitter.Publish(context.Background(), e, "evt", 42); err != nil {
+		fmt.Println(err)
+		return
+	}
+	fmt.Println(got)
+
+	// Output:
+	// true
+	// 0
+	// 42
+}

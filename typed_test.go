@@ -131,6 +131,15 @@ func TestPublishPropagatesEmitterErrors(t *testing.T) {
 	require.ErrorIs(t, Publish(context.Background(), e, "evt", 1), ErrEmitterClosed)
 }
 
+func TestPublishRejectsNilContext(t *testing.T) {
+	t.Parallel()
+	e := New()
+	defer e.Close()
+
+	var ctx context.Context
+	require.ErrorIs(t, Publish(ctx, e, "evt", 1), ErrNilContext)
+}
+
 func TestPublishIsTypeSafeOnEntry(t *testing.T) {
 	t.Parallel()
 	e := New()

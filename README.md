@@ -57,6 +57,7 @@ func main() {
 ```
 
 More runnable examples in [`examples/`](examples/).
+For durable API and dispatch contracts, see [`SPECS/20-api-specs.md`](SPECS/20-api-specs.md).
 
 ## Concepts
 
@@ -64,7 +65,7 @@ More runnable examples in [`examples/`](examples/).
 | --- | --- |
 | `Emitter` | Owns topic routing and dispatch. Construct with `New`. |
 | `Listener` | `func(ctx context.Context, ev Event) error`. |
-| `Event` | Read-only view of the in-flight emission: `Topic()`, `Payload()`, `Stop()`. |
+| `Event` | Callback-local view of one emission: `Topic()`, `Payload()`, `Stop()`. |
 | `Subscription` | Handle returned by `On`; call `Cancel()` to remove the listener. |
 | `Priority` | Plain `int`. Higher runs first. Sentinels: `Lowest`, `Low`, `Normal`, `High`, `Highest`. |
 
@@ -99,7 +100,7 @@ _, _ = e.On("evt", handler, emitter.Once())
 
 ## Stopping dispatch
 
-`Event.Stop()` halts remaining listeners for the current emission. It takes effect after the current listener returns:
+`Event.Stop()` halts remaining listeners for the current emission. The emitter does not mutate the payload; `Stop` is a control signal for the current callback and takes effect after the listener returns:
 
 ```go
 _, _ = e.On("evt", func(_ context.Context, ev emitter.Event) error {
@@ -118,8 +119,9 @@ err := e.Emit(ctx, "evt", payload)
 
 - All listener errors are joined via `errors.Join`. Use `errors.Is` / `errors.AsType` to inspect typed errors.
 - A panicking listener returns a `*PanicError` wrapping `ErrListenerPanic`. The raw panic value is on `pe.Value`; if it was an `error`, it appears in the unwrap chain too.
+- Passing a nil context returns `ErrNilContext`.
 - Cancelling `ctx` mid-dispatch surfaces `ctx.Err()` in the joined result and skips remaining listeners.
-- Sentinels: `ErrEmitterClosed`, `ErrInvalidTopicName`, `ErrNilListener`, `ErrListenerPanic`, `ErrPayloadType`.
+- Sentinels: `ErrEmitterClosed`, `ErrInvalidTopicName`, `ErrNilListener`, `ErrNilContext`, `ErrListenerPanic`, `ErrPayloadType`.
 
 ## Typed helpers
 
@@ -137,7 +139,7 @@ _, _ = emitter.Subscribe(e, "order.shipped",
 _ = emitter.Publish(context.Background(), e, "order.shipped", OrderShipped{ID: "ord-7"})
 ```
 
-If a published payload's dynamic type does not match `T`, the listener is skipped and the emit returns an error wrapping `ErrPayloadType`.
+If a published payload's dynamic type does not match `T`, the listener is skipped and the emit returns an error wrapping `ErrPayloadType`. When a typed subscription also uses `Once()`, a type mismatch does not consume the listener; the first matching payload can still fire it.
 
 ## Asynchronous dispatch (optional)
 
@@ -150,20 +152,31 @@ go get github.com/kaptinlin/emitter/pool
 ```go
 import (
     "context"
+    "errors"
+    "log/slog"
 
     "github.com/kaptinlin/emitter"
     "github.com/kaptinlin/emitter/pool"
 )
 
-p := pool.New(64, 1024) // 64 workers, queue cap 1024
+p := pool.New(64, 1024, pool.WithLogger(slog.Default())) // 64 workers, queue cap 1024
 defer p.Close()
 
 if err := p.Submit(ctx, e, "user.created", payload); err != nil {
-    // errors.Is(err, pool.ErrPoolFull) under saturation
+    switch {
+    case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+        return err
+    case errors.Is(err, pool.ErrPoolClosed):
+        return err
+    case errors.Is(err, pool.ErrPoolFull):
+        // shed load — pool saturated
+    default:
+        return err
+    }
 }
 ```
 
-The pool's underlying engine is an implementation detail; only `Pool`, `New`, `Submit`, `Close`, and `ErrPoolFull` are part of the API.
+The pool's underlying engine is an implementation detail. Its public surface is `Pool`, `New`, `Submit`, `Close`, `Option`, `WithLogger`, `ErrPoolFull`, and `ErrPoolClosed`. Listener errors remain asynchronous and are logged through the pool's configured logger.
 
 ## Concurrency
 

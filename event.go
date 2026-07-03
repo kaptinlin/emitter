@@ -1,6 +1,6 @@
 package emitter
 
-// Event is the view delivered to a [Listener] for a single emission.
+// Event is the callback-local view delivered to a [Listener] for one emission.
 // The emitter does not mutate Payload; listeners receive the value passed to Emit.
 type Event interface {
 	// Topic returns the topic the event was emitted on.
@@ -8,6 +8,7 @@ type Event interface {
 	// Payload returns the value passed to Emit.
 	Payload() any
 	// Stop halts dispatch to remaining listeners within this emit.
+	// It should be called before the listener returns.
 	Stop()
 }
 

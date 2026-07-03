@@ -12,7 +12,8 @@ import (
 // payload whose dynamic type is not T, the callback is not invoked and the
 // listener returns an error wrapping [ErrPayloadType] which is joined into the
 // Emit result. For interface payload types, a nil payload is delivered as T's
-// zero value.
+// zero value. When combined with [Once], a payload type mismatch does not
+// consume the once listener.
 //
 // Subscribe is sugar over [Emitter.On]; it does not change dispatch semantics.
 func Subscribe[T any](

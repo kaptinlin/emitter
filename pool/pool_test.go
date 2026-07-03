@@ -2,6 +2,7 @@ package pool_test
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -45,27 +46,45 @@ func TestPoolDispatchesAsync(t *testing.T) {
 
 func TestPoolNewClampsInvalidLimits(t *testing.T) {
 	t.Parallel()
-	p := pool.New(0, 0)
-	defer p.Close()
 
-	e := emitter.New()
-	defer e.Close()
+	cases := []struct {
+		name       string
+		maxWorkers int
+		maxQueue   int
+	}{
+		{name: "zero values", maxWorkers: 0, maxQueue: 0},
+		{name: "negative workers", maxWorkers: -1, maxQueue: 4},
+		{name: "negative queue", maxWorkers: 4, maxQueue: -1},
+		{name: "negative values", maxWorkers: -1, maxQueue: -1},
+	}
 
-	done := make(chan struct{})
-	mustOn(t, e, "evt", func(context.Context, emitter.Event) error {
-		close(done)
-		return nil
-	})
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	require.NoError(t, p.Submit(t.Context(), e, "evt", nil))
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("listener did not run within 1s")
+			p := pool.New(tc.maxWorkers, tc.maxQueue)
+			defer p.Close()
+
+			e := emitter.New()
+			defer e.Close()
+
+			done := make(chan struct{})
+			mustOn(t, e, "evt", func(context.Context, emitter.Event) error {
+				close(done)
+				return nil
+			})
+
+			require.NoError(t, p.Submit(t.Context(), e, "evt", nil))
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("listener did not run within 1s")
+			}
+		})
 	}
 }
 
-func TestPoolSubmitAfterCloseReturnsErrPoolFull(t *testing.T) {
+func TestPoolSubmitAfterCloseReturnsErrPoolClosed(t *testing.T) {
 	t.Parallel()
 	p := pool.New(1, 1)
 	p.Close()
@@ -73,7 +92,16 @@ func TestPoolSubmitAfterCloseReturnsErrPoolFull(t *testing.T) {
 	e := emitter.New()
 	defer e.Close()
 
-	require.ErrorIs(t, p.Submit(t.Context(), e, "evt", nil), pool.ErrPoolFull)
+	require.ErrorIs(t, p.Submit(t.Context(), e, "evt", nil), pool.ErrPoolClosed)
+}
+
+func TestPoolCloseIdempotent(t *testing.T) {
+	t.Parallel()
+	p := pool.New(1, 1)
+
+	p.Close()
+	p.Close()
+	p.Close()
 }
 
 func TestPoolFullReturnsErrPoolFull(t *testing.T) {
@@ -133,6 +161,39 @@ func TestPoolCloseWaitsForInFlight(t *testing.T) {
 	require.Equal(t, int32(4), fired.Load())
 }
 
+func TestPoolSubmitRejectsNilContext(t *testing.T) {
+	t.Parallel()
+	p := pool.New(1, 1)
+	defer p.Close()
+
+	e := emitter.New()
+	defer e.Close()
+
+	var ctx context.Context
+	require.ErrorIs(t, p.Submit(ctx, e, "evt", nil), emitter.ErrNilContext)
+}
+
+func TestPoolSubmitRejectsCanceledContextBeforeEnqueue(t *testing.T) {
+	t.Parallel()
+	p := pool.New(1, 1)
+	defer p.Close()
+
+	e := emitter.New()
+	defer e.Close()
+
+	var fired atomic.Bool
+	mustOn(t, e, "evt", func(context.Context, emitter.Event) error {
+		fired.Store(true)
+		return nil
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	require.ErrorIs(t, p.Submit(ctx, e, "evt", nil), context.Canceled)
+	require.False(t, fired.Load())
+}
+
 func TestPoolSwallowsListenerErrors(t *testing.T) {
 	t.Parallel()
 	// Listener errors are logged via slog, not surfaced to the submitter.
@@ -153,8 +214,68 @@ func TestPoolSwallowsListenerErrors(t *testing.T) {
 	ran.Wait()
 }
 
+func TestPoolLogsListenerErrorsWithConfiguredLogger(t *testing.T) {
+	t.Parallel()
+
+	records := make(chan capturedLogRecord, 1)
+	p := pool.New(1, 4, pool.WithLogger(slog.New(captureLogHandler{records: records})))
+	defer p.Close()
+
+	e := emitter.New()
+	defer e.Close()
+
+	mustOn(t, e, "evt", func(context.Context, emitter.Event) error {
+		return errSentinel
+	})
+
+	require.NoError(t, p.Submit(t.Context(), e, "evt", nil))
+
+	select {
+	case record := <-records:
+		require.Equal(t, slog.LevelError, record.level)
+		require.Equal(t, "emitter/pool: emit failed", record.message)
+		require.Equal(t, "evt", record.attrs["topic"])
+		gotErr, ok := record.attrs["err"].(error)
+		require.True(t, ok, "log err attr should be an error")
+		require.ErrorIs(t, gotErr, errSentinel)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for listener error log")
+	}
+}
+
 var errSentinel = errSentinelType("listener said no")
 
 type errSentinelType string
 
 func (e errSentinelType) Error() string { return string(e) }
+
+type capturedLogRecord struct {
+	level   slog.Level
+	message string
+	attrs   map[string]any
+}
+
+type captureLogHandler struct {
+	records chan<- capturedLogRecord
+}
+
+func (h captureLogHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+//nolint:gocritic // slog.Handler requires slog.Record by value.
+func (h captureLogHandler) Handle(_ context.Context, record slog.Record) error {
+	attrs := make(map[string]any, record.NumAttrs())
+	record.Attrs(func(attr slog.Attr) bool {
+		attrs[attr.Key] = attr.Value.Any()
+		return true
+	})
+	h.records <- capturedLogRecord{
+		level:   record.Level,
+		message: record.Message,
+		attrs:   attrs,
+	}
+	return nil
+}
+
+func (h captureLogHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+
+func (h captureLogHandler) WithGroup(string) slog.Handler { return h }
