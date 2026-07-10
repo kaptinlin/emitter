@@ -99,6 +99,29 @@ func BenchmarkMatchParts(b *testing.B) {
 	}
 }
 
+func BenchmarkMatchPartsAdversarialMiss(b *testing.B) {
+	for _, size := range []int{8, 12, 16, 20, 24} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			pattern, subject := adversarialMatchInput(size)
+
+			for b.Loop() {
+				if matchParts(pattern, subject, 0, 0) {
+					b.Fatal("pattern should not match subject")
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkMatchPartsLongSuffixMiss(b *testing.B) {
+	pattern, subject := longSuffixMatchInput(64)
+	for b.Loop() {
+		if matchParts(pattern, subject, 0, 0) {
+			b.Fatal("pattern should not match subject")
+		}
+	}
+}
+
 func BenchmarkEmitConcurrent(b *testing.B) {
 	e := New()
 	defer e.Close()
@@ -139,5 +162,22 @@ func BenchmarkOnAndCancel(b *testing.B) {
 			b.Fatal(err)
 		}
 		s.Cancel()
+	}
+}
+
+func BenchmarkEmitAfterWildcardChurn(b *testing.B) {
+	e := New()
+	defer e.Close()
+	for i := range 1_000 {
+		s := mustBenchmarkOn(b, e, "wild."+strconv.Itoa(i)+".*", func(context.Context, Event) error { return nil })
+		s.Cancel()
+	}
+
+	ctx := context.Background()
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := e.Emit(ctx, "wild.none.evt", nil); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

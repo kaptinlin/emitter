@@ -13,6 +13,7 @@ type Subscription interface {
 
 type subscription struct {
 	emitter   *Emitter
+	route     *bucket
 	pattern   string
 	id        uint64
 	cancelled atomic.Bool
@@ -21,7 +22,7 @@ type subscription struct {
 func (s *subscription) Topic() string { return s.pattern }
 
 func (s *subscription) Cancel() {
-	if s.cancelled.CompareAndSwap(false, true) {
-		s.emitter.removeListener(s.pattern, s.id)
+	if s.route != nil && s.cancelled.CompareAndSwap(false, true) {
+		s.emitter.detach(s.route, s.id)
 	}
 }

@@ -21,8 +21,9 @@ Bounded asynchronous dispatch lives in a sibling module `emitter/pool` so users 
 task test        # Run `go test -race ./...` in root and pool modules
 task lint        # Run golangci-lint and tidy checks in root and pool modules
 task test-fuzz   # Run fuzz coverage for topic matching
+task fix         # Format Go source and update module files
 task clean       # Remove local build artifacts and test cache
-task verify      # Run deps, fmt, vet, lint, test, and vuln checks
+task verify      # Run read-only format, vet, lint, test, and vuln checks
 ```
 
 The pool sibling has its own module; root Task commands run module-aware checks for both the core and pool modules.
@@ -33,8 +34,8 @@ The pool sibling has its own module; root Task commands run module-aware checks 
 emitter/
 ├── go.mod                # core: stdlib only (testify is dev-only)
 ├── doc.go                # package doc — topic grammar, dispatch semantics
-├── emitter.go            # Emitter struct: exact sync.Map + COW wildcard list
-├── topic.go              # internal `bucket`: snapshot dispatch under RWMutex
+├── emitter.go            # Emitter: routing registry and atomic membership snapshots
+├── topic.go              # internal `bucket`: listener storage and snapshot dispatch
 ├── event.go              # Event interface + internal event struct
 ├── listener.go           # Listener type, WithPriority, Once
 ├── subscription.go       # Subscription handle (idempotent Cancel)
@@ -51,16 +52,16 @@ emitter/
 
 ### Core responsibilities
 
-- **`Emitter`** owns topic routing, the closed flag, and listener-id allocation. Construct with `New`.
-- **`bucket`** (internal, per pattern) owns listener storage, ordering, and per-topic dispatch via a snapshot taken under `RLock`.
+- **`Emitter`** owns topic routing, listener membership, the closed flag, and listener-id allocation. Construct with `New`.
+- **`bucket`** (internal, per pattern) owns listener storage and ordering. Removing its final listener also removes the route from the emitter registry.
 - **`event`** (internal, per emission) holds payload and `stopped` flag; only the `Event` interface is public.
 - **`Subscription`** is the cancellation handle; `Cancel` is idempotent via `atomic.Bool`.
-- **`pool.Pool`** is optional and lives in the sibling module; the underlying engine (`alitto/pond`) is an implementation detail.
+- **`pool.Pool`** is optional and lives in the sibling module; it owns the admission boundary while the underlying engine (`alitto/pond`) remains an implementation detail.
 
 ### Dispatch semantics
 
 - Listeners run **synchronously** in priority order (high → low). Equal priorities run in registration order.
-- Each emit clones the listener slice under `RLock`, releases the lock, then runs listeners outside it — listeners may safely call `On` / `Cancel` on the same emitter.
+- Each emit captures exact and wildcard membership under one registry read boundary, then releases all registry and bucket locks before sorting or invoking listeners. Listeners may safely call `On` / `Cancel` on the same emitter; those changes affect the next snapshot.
 - `Event.Stop()` halts the remaining listeners for the current emit only.
 - Listener errors are joined via `errors.Join`. `ctx.Err()` is appended and dispatch stops if the context is cancelled mid-loop.
 - Panics are recovered into `*PanicError` (which unwraps to `ErrListenerPanic` and, when applicable, the original error cause).
@@ -83,6 +84,13 @@ emitter/
 - **No runtime reconfiguration.** Configuration is fixed at construction. There are no `SetXxx` methods that race with `Emit`.
 - **Idempotent destructors.** `Subscription.Cancel` and `Emitter.Close` may be called more than once. `Close` returns nothing — there is no error to surface.
 
+## Concurrency Invariants
+
+- Lock order is `closeMu` → `registryMu` → bucket lock. Code must never acquire these locks in reverse order.
+- Listener callbacks run without emitter registry or bucket locks held.
+- `On`, `Cancel`, and `Once` cleanup mutate membership through the emitter-owned registry boundary. Empty exact and wildcard routes are removed by route identity so stale subscriptions cannot remove a replacement route.
+- `pool.Submit` and `pool.Close` share one admission boundary. Every successful submission belongs to the accepted set that `Close` drains; draining occurs after releasing the admission lock.
+
 ## Coding Rules
 
 ### Must Follow
@@ -94,6 +102,7 @@ emitter/
 - Use the sentinels in `errors.go` for caller-visible failure modes — never invent ad-hoc error strings for the same condition.
 - Keep wildcard semantics aligned with `utils.go`: `*` matches one segment, `**` matches zero or more segments.
 - Pre-split wildcard patterns at registration time; don't re-split on every emit.
+- Keep topic matching iterative and independent of input-depth recursion. Matcher changes require the test oracle, structured fuzzing, and representative benchmarks.
 - Keep `examples/`, `pool/examples/`, `example_test.go`, and `README.md` in sync with the public API.
 
 ### Forbidden
@@ -118,7 +127,7 @@ When you hit a bug or limitation in a dependency library:
 
 ## Error Handling
 
-- Sentinels: `ErrEmitterClosed`, `ErrInvalidTopicName`, `ErrNilListener`, `ErrNilContext`, `ErrListenerPanic`, `ErrPayloadType`. The pool module adds `pool.ErrPoolFull` and `pool.ErrPoolClosed`.
+- Sentinels: `ErrEmitterClosed`, `ErrInvalidTopicName`, `ErrNilListener`, `ErrNilContext`, `ErrNilEmitter`, `ErrListenerPanic`, `ErrPayloadType`. The pool module adds `pool.ErrPoolFull` and `pool.ErrPoolClosed`.
 - Listener panics are wrapped in `*PanicError`. Match with `errors.Is(err, ErrListenerPanic)`. If the panic value is itself an `error`, it appears in the unwrap chain too — match with `errors.Is(err, originalCause)`.
 - `Emit` returns `errors.Join(...)` of all listener errors. Use `errors.Is` / `errors.AsType` to inspect typed errors.
 - Cancelling `ctx` mid-dispatch surfaces `ctx.Err()` in the joined result and skips remaining listeners.
@@ -131,6 +140,26 @@ When you hit a bug or limitation in a dependency library:
 - Prefer table-driven tests for grammar / matching / priority behavior.
 - Topic-matching changes must keep `task test-fuzz` clean — `FuzzMatchTopicPattern` exercises both validator and matcher.
 - Validate the documented behavior with example tests (`example_test.go`) — they double as godoc snippets.
+- `task verify` is read-only. It must detect format or module drift without rewriting source, `go.mod`, or `go.sum`, and dependency commands run with module-readonly behavior.
+
+## Agent Workflow
+
+1. If `.codegraph/` exists, use CodeGraph before text search when locating code or tracing behavior.
+2. Read the relevant implementation, tests, SPECS, and reference evidence before changing a contract.
+3. Keep implementation, behavior tests, README, package docs, and SPECS aligned at the public boundary.
+4. Run `task lint` and `task test`; add `task test-fuzz` for matcher changes and use `task verify` for final read-only validation.
+
+## References Index
+
+Reference code is evidence, not an API template:
+
+| Reference | Relevant evidence |
+|-----------|-------------------|
+| [.references/eventemitter3](.references/eventemitter3/) | Compact JavaScript listener registry and route cleanup behavior. |
+| [.references/olebedev-emitter](.references/olebedev-emitter/) | Go emitter lifecycle, wildcard registration, and listener removal tradeoffs. |
+| [.references/gookit-event](.references/gookit-event/) | Go event manager routing, removal, and matcher constraints. |
+| [.references/mitt](.references/mitt/) | Minimal wildcard event API and surface-area restraint. |
+| [.references/asaskevich-eventbus](.references/asaskevich-eventbus/) | Go event bus concurrency and registration alternatives. |
 
 ## Dependencies
 

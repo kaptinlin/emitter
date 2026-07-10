@@ -1,10 +1,10 @@
 module github.com/kaptinlin/emitter/pool
 
-go 1.26.4
+go 1.26.5
 
 require (
 	github.com/alitto/pond v1.9.2
-	github.com/kaptinlin/emitter v0.5.3
+	github.com/kaptinlin/emitter v0.5.4
 	github.com/stretchr/testify v1.11.1
 )
 

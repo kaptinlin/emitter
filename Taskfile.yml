@@ -61,9 +61,25 @@ tasks:
         echo "Downloading dependencies..."
         for dir in {{.MODULES}}; do
           echo "==> $dir"
-          (cd "$dir" && GOWORK=off go mod download && GOWORK=off go mod tidy)
+          (cd "$dir" && GOWORK=off go mod download)
         done
 
+  tidy:
+    desc: Update Go module files
+    cmds:
+      - |
+        set -e
+        echo "Tidying Go module files..."
+        for dir in {{.MODULES}}; do
+          echo "==> $dir"
+          (cd "$dir" && GOWORK=off go mod tidy)
+        done
+
+  fix:
+    desc: Format Go source and update module files
+    cmds:
+      - task: fmt
+      - task: tidy
 
   deps:update:
     desc: Update dependencies for the root module and any nested modules
@@ -184,9 +200,8 @@ tasks:
         echo "Checking go.mod and go.sum are tidy..."
         for dir in {{.MODULES}}; do
           echo "==> $dir"
-          (cd "$dir" && GOWORK=off go mod tidy)
+          (cd "$dir" && GOWORK=off go mod tidy -diff)
         done
-        git diff --exit-code -- go.mod go.sum pool/go.mod pool/go.sum
 
   yamllint:
     desc: Run yamllint
@@ -217,6 +232,24 @@ tasks:
           (cd "$dir" && GOWORK=off "$lint_binary" fmt ./...)
         done
 
+  fmt-check:
+    desc: Check Go source formatting without changing files
+    deps:
+      - install-golangci-lint
+    cmds:
+      - |
+        set -e
+        echo "Checking Go source formatting..."
+        lint_binary="{{.GOLANGCI_LINT_BINARY}}"
+        for dir in {{.MODULES}}; do
+          echo "==> $dir"
+          diff="$(cd "$dir" && GOWORK=off "$lint_binary" fmt --diff ./...)"
+          if [ -n "$diff" ]; then
+            printf '%s\n' "$diff"
+            exit 1
+          fi
+        done
+
   vet:
     desc: Run go vet
     cmds:
@@ -229,10 +262,11 @@ tasks:
         done
 
   verify:
-    desc: Run all verification steps (deps, format, vet, lint, test, vuln)
+    desc: Run all checks without changing tracked files
+    env:
+      GOFLAGS: -mod=readonly
     cmds:
-      - task: deps
-      - task: fmt
+      - task: fmt-check
       - task: vet
       - task: lint
       - task: test

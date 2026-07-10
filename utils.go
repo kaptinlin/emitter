@@ -62,28 +62,25 @@ func hasWildcard(pattern string) bool {
 // matchParts reports whether sp matches pattern parts pp from indices p, s.
 // '*' matches exactly one segment; '**' matches zero or more segments.
 func matchParts(pp, sp []string, p, s int) bool {
-	if p == len(pp) {
-		return s == len(sp)
-	}
-	if pp[p] == multiWildcard {
-		if p == len(pp)-1 {
-			return true
+	globstar, retrySubject := -1, -1
+	for s < len(sp) {
+		switch {
+		case p < len(pp) && pp[p] == multiWildcard:
+			globstar, retrySubject = p, s
+			p++
+		case p < len(pp) && (pp[p] == singleWildcard || pp[p] == sp[s]):
+			p++
+			s++
+		case globstar >= 0:
+			retrySubject++
+			s = retrySubject
+			p = globstar + 1
+		default:
+			return false
 		}
-		for i := s; i <= len(sp); i++ {
-			if matchParts(pp, sp, p+1, i) {
-				return true
-			}
-		}
-		return false
 	}
-	if s == len(sp) {
-		return false
+	for p < len(pp) && pp[p] == multiWildcard {
+		p++
 	}
-	if pp[p] == singleWildcard {
-		return matchParts(pp, sp, p+1, s+1)
-	}
-	if pp[p] == sp[s] {
-		return matchParts(pp, sp, p+1, s+1)
-	}
-	return false
+	return p == len(pp)
 }

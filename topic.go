@@ -25,8 +25,11 @@ type dispatchItem struct {
 // Dispatch uses a snapshot taken under RLock and runs listeners outside
 // the lock to keep listener bodies free to call back into the Emitter.
 type bucket struct {
-	mu     sync.RWMutex
-	sorted []*listenerItem // priority desc, then registration order
+	mu       sync.RWMutex
+	owner    *Emitter
+	pattern  string
+	wildcard bool
+	sorted   []*listenerItem // priority desc, then registration order
 }
 
 func newBucket() *bucket { return &bucket{} }
@@ -46,12 +49,8 @@ func (b *bucket) add(it *listenerItem) {
 	b.sorted = slices.Insert(b.sorted, idx, it)
 }
 
-func (b *bucket) remove(id uint64) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.sorted = slices.DeleteFunc(b.sorted, func(it *listenerItem) bool {
-		return it.id == id
-	})
+func (b *bucket) remove(id uint64) bool {
+	return b.removeMany([]uint64{id})
 }
 
 func (b *bucket) snapshot() []dispatchItem {
@@ -110,17 +109,22 @@ func triggerItems(ctx context.Context, ev *event, items []dispatchItem) []error 
 	}
 
 	for bucket, onceIDs := range onceByBucket {
-		bucket.removeMany(onceIDs)
+		if bucket.owner == nil {
+			bucket.removeMany(onceIDs)
+		} else {
+			bucket.owner.detach(bucket, onceIDs...)
+		}
 	}
 	return errs
 }
 
-func (b *bucket) removeMany(ids []uint64) {
+func (b *bucket) removeMany(ids []uint64) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.sorted = slices.DeleteFunc(b.sorted, func(it *listenerItem) bool {
 		return slices.Contains(ids, it.id)
 	})
+	return len(b.sorted) == 0
 }
 
 // safeCall runs l with panic recovery, wrapping any panic as a *PanicError.

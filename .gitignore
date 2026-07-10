@@ -63,8 +63,6 @@ task.md
 .plan/*.md
 .plans/
 .plans/*
-reports/
-reports/*
 plan*.md
 PLAN*.md
 improve*.md

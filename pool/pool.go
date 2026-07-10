@@ -29,7 +29,6 @@ import (
 	"errors"
 	"log/slog"
 	"sync"
-	"sync/atomic"
 
 	"github.com/alitto/pond"
 
@@ -49,10 +48,11 @@ var ErrPoolClosed = errors.New("emitter/pool: closed")
 //
 // The zero value of Pool is not usable; always construct via [New].
 type Pool struct {
-	p        *pond.WorkerPool
-	logger   *slog.Logger
-	closed   atomic.Bool
-	stopOnce sync.Once
+	p           *pond.WorkerPool
+	logger      *slog.Logger
+	admissionMu sync.Mutex // serializes TrySubmit with close; never held while draining
+	closed      bool
+	stopOnce    sync.Once
 }
 
 // Option configures a [Pool] at construction.
@@ -89,10 +89,11 @@ func New(maxWorkers, maxQueue int, opts ...Option) *Pool {
 	}
 }
 
-// Submit schedules an asynchronous emit. Returns [ErrPoolFull] if the queue
-// has no room and [ErrPoolClosed] after Close. Listener errors raised during
-// dispatch are logged via slog at error level with the topic and error attached;
-// the submitter is not blocked on listener completion.
+// Submit schedules an asynchronous emit. It returns [emitter.ErrNilContext] or
+// [emitter.ErrNilEmitter] for invalid inputs, [ErrPoolFull] if the queue has no
+// room, and [ErrPoolClosed] after Close. Listener errors raised during dispatch
+// are logged via slog at error level with the topic and error attached; the
+// submitter is not blocked on listener completion.
 func (pl *Pool) Submit(ctx context.Context, e *emitter.Emitter, topic string, payload any) error {
 	if ctx == nil {
 		return emitter.ErrNilContext
@@ -100,7 +101,12 @@ func (pl *Pool) Submit(ctx context.Context, e *emitter.Emitter, topic string, pa
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if pl.closed.Load() {
+	if e == nil {
+		return emitter.ErrNilEmitter
+	}
+	pl.admissionMu.Lock()
+	defer pl.admissionMu.Unlock()
+	if pl.closed {
 		return ErrPoolClosed
 	}
 	if !pl.p.TrySubmit(func() {
@@ -108,9 +114,6 @@ func (pl *Pool) Submit(ctx context.Context, e *emitter.Emitter, topic string, pa
 			pl.logger.ErrorContext(ctx, "emitter/pool: emit failed", "topic", topic, "err", err)
 		}
 	}) {
-		if pl.closed.Load() {
-			return ErrPoolClosed
-		}
 		return ErrPoolFull
 	}
 	return nil
@@ -119,6 +122,10 @@ func (pl *Pool) Submit(ctx context.Context, e *emitter.Emitter, topic string, pa
 // Close stops accepting submissions and waits for in-flight tasks to finish.
 // After Close, further [Pool.Submit] calls return [ErrPoolClosed].
 func (pl *Pool) Close() {
-	pl.closed.Store(true)
-	pl.stopOnce.Do(pl.p.StopAndWait)
+	pl.stopOnce.Do(func() {
+		pl.admissionMu.Lock()
+		pl.closed = true
+		pl.admissionMu.Unlock()
+		pl.p.StopAndWait()
+	})
 }

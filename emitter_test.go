@@ -3,6 +3,7 @@ package emitter
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -548,6 +549,86 @@ func TestCloseDuringEmitDoesNotInterruptSnapshot(t *testing.T) {
 	require.ErrorIs(t, e.Emit(context.Background(), "evt", nil), ErrEmitterClosed)
 }
 
+func TestMatchingListenersLinearizesMembershipMutation(t *testing.T) {
+	e := New()
+	defer e.Close()
+	exact := mustOn(t, e, "user.created", func(context.Context, Event) error { return nil })
+	target := mustOn(t, e, "user.*", func(context.Context, Event) error { return nil })
+	mustOn(t, e, "**", func(context.Context, Event) error { return nil })
+	exactRoute := exact.(*subscription).route
+
+	exactRoute.mu.Lock()
+	started := make(chan struct{})
+	done := make(chan []dispatchItem, 1)
+	go func() {
+		close(started)
+		done <- e.matchingListeners("user.created")
+	}()
+	<-started
+
+	readerLocked := false
+	for range 10_000 {
+		select {
+		case <-done:
+			exactRoute.mu.Unlock()
+			t.Fatal("matchingListeners returned without joining the membership boundary")
+		default:
+		}
+		if !e.registryMu.TryLock() {
+			readerLocked = true
+			break
+		}
+		e.registryMu.Unlock()
+		runtime.Gosched()
+	}
+	if !readerLocked {
+		exactRoute.mu.Unlock()
+		t.Fatal("matchingListeners did not acquire the membership read lock")
+	}
+
+	cancelled := make(chan struct{})
+	go func() {
+		target.Cancel()
+		close(cancelled)
+	}()
+	exactRoute.mu.Unlock()
+
+	require.Len(t, <-done, 3, "snapshot-before-mutation must include every original route")
+	<-cancelled
+	require.Len(t, e.matchingListeners("user.created"), 2, "mutation-before-snapshot must exclude the cancelled route")
+}
+
+func TestEmitSnapshotsExactAndWildcardRoutesTogether(t *testing.T) {
+	t.Parallel()
+
+	e := New()
+	defer e.Close()
+	var (
+		order  []string
+		target Subscription
+	)
+	mustOn(t, e, "user.created", func(context.Context, Event) error {
+		order = append(order, "exact")
+		target.Cancel()
+		return nil
+	}, WithPriority(Highest))
+	target = mustOn(t, e, "user.*", func(context.Context, Event) error {
+		order = append(order, "single")
+		return nil
+	}, WithPriority(High))
+	mustOn(t, e, "**", func(context.Context, Event) error {
+		order = append(order, "multi")
+		return nil
+	}, WithPriority(Low))
+
+	require.NoError(t, e.Emit(context.Background(), "user.created", nil))
+	require.Equal(t, []string{"exact", "single", "multi"}, order)
+
+	order = nil
+	require.NoError(t, e.Emit(context.Background(), "user.created", nil))
+	require.Equal(t, []string{"exact", "multi"}, order)
+}
+
 func TestRegisterDuringEmitAffectsNextSnapshot(t *testing.T) {
 	t.Parallel()
 
@@ -658,6 +739,186 @@ func TestSubscriptionCancelRemovesListener(t *testing.T) {
 	sub.Cancel()
 	require.NoError(t, e.Emit(context.Background(), "evt", nil))
 	require.Equal(t, 1, hits)
+}
+
+func TestCancelLastListenerRemovesRoute(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		pattern string
+	}{
+		{name: "exact", pattern: "evt"},
+		{name: "wildcard", pattern: "user.*"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			e := New()
+			defer e.Close()
+			sub := mustOn(t, e, tt.pattern, func(context.Context, Event) error { return nil })
+
+			sub.Cancel()
+
+			exact, wildcard := routeCounts(e)
+			require.Zero(t, exact)
+			require.Zero(t, wildcard)
+		})
+	}
+}
+
+func TestOnceLastListenerRemovesRoute(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		pattern string
+		topic   string
+	}{
+		{name: "exact", pattern: "evt", topic: "evt"},
+		{name: "wildcard", pattern: "user.*", topic: "user.created"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			e := New()
+			defer e.Close()
+			mustOn(t, e, tt.pattern, func(context.Context, Event) error { return nil }, Once())
+
+			require.NoError(t, e.Emit(context.Background(), tt.topic, nil))
+
+			exact, wildcard := routeCounts(e)
+			require.Zero(t, exact)
+			require.Zero(t, wildcard)
+		})
+	}
+}
+
+func TestOnceFailureRemovesLastRoute(t *testing.T) {
+	t.Parallel()
+
+	wantErr := errors.New("listener failed")
+	tests := []struct {
+		name    string
+		pattern string
+		topic   string
+		listen  Listener
+		wantErr error
+	}{
+		{
+			name:    "exact error",
+			pattern: "evt",
+			topic:   "evt",
+			listen:  func(context.Context, Event) error { return wantErr },
+			wantErr: wantErr,
+		},
+		{
+			name:    "wildcard error",
+			pattern: "user.*",
+			topic:   "user.created",
+			listen:  func(context.Context, Event) error { return wantErr },
+			wantErr: wantErr,
+		},
+		{
+			name:    "exact panic",
+			pattern: "evt",
+			topic:   "evt",
+			listen:  func(context.Context, Event) error { panic("listener failed") },
+			wantErr: ErrListenerPanic,
+		},
+		{
+			name:    "wildcard panic",
+			pattern: "user.*",
+			topic:   "user.created",
+			listen:  func(context.Context, Event) error { panic("listener failed") },
+			wantErr: ErrListenerPanic,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			e := New()
+			defer e.Close()
+			mustOn(t, e, tt.pattern, tt.listen, Once())
+
+			require.ErrorIs(t, e.Emit(context.Background(), tt.topic, nil), tt.wantErr)
+
+			exact, wildcard := routeCounts(e)
+			require.Zero(t, exact)
+			require.Zero(t, wildcard)
+		})
+	}
+}
+
+func TestCancelLastListenerConcurrentWithReplacement(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		pattern string
+		topic   string
+	}{
+		{name: "exact", pattern: "evt", topic: "evt"},
+		{name: "wildcard", pattern: "user.*", topic: "user.created"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			e := New()
+			defer e.Close()
+			for range 100 {
+				old := mustOn(t, e, tt.pattern, func(context.Context, Event) error { return nil })
+
+				start := make(chan struct{})
+				result := make(chan Subscription, 1)
+				errCh := make(chan error, 1)
+				var wg sync.WaitGroup
+				wg.Go(func() {
+					<-start
+					sub, err := e.On(tt.pattern, func(context.Context, Event) error { return nil })
+					if err != nil {
+						errCh <- err
+						return
+					}
+					result <- sub
+				})
+				wg.Go(func() {
+					<-start
+					old.Cancel()
+				})
+				close(start)
+				wg.Wait()
+
+				select {
+				case err := <-errCh:
+					t.Fatal(err)
+				default:
+				}
+				replacement := <-result
+				require.NoError(t, e.Emit(context.Background(), tt.topic, nil))
+				replacement.Cancel()
+			}
+		})
+	}
+}
+
+func routeCounts(e *Emitter) (exact, wildcard int) {
+	e.exact.Range(func(any, any) bool {
+		exact++
+		return true
+	})
+	if routes := e.wildcard.Load(); routes != nil {
+		wildcard = len(*routes)
+	}
+	return exact, wildcard
 }
 
 func TestSubscriptionCancelIdempotent(t *testing.T) {

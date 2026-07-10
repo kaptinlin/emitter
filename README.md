@@ -29,7 +29,7 @@ For high-throughput fire-and-forget dispatch, an optional sibling module ([`emit
 go get github.com/kaptinlin/emitter
 ```
 
-Requires Go 1.26.4 or newer.
+Requires Go 1.26.5 or newer.
 
 ## Quick start
 
@@ -121,7 +121,7 @@ err := e.Emit(ctx, "evt", payload)
 - A panicking listener returns a `*PanicError` wrapping `ErrListenerPanic`. The raw panic value is on `pe.Value`; if it was an `error`, it appears in the unwrap chain too.
 - Passing a nil context returns `ErrNilContext`.
 - Cancelling `ctx` mid-dispatch surfaces `ctx.Err()` in the joined result and skips remaining listeners.
-- Sentinels: `ErrEmitterClosed`, `ErrInvalidTopicName`, `ErrNilListener`, `ErrNilContext`, `ErrListenerPanic`, `ErrPayloadType`.
+- Sentinels: `ErrEmitterClosed`, `ErrInvalidTopicName`, `ErrNilListener`, `ErrNilContext`, `ErrNilEmitter`, `ErrListenerPanic`, `ErrPayloadType`.
 
 ## Typed helpers
 
@@ -176,12 +176,12 @@ if err := p.Submit(ctx, e, "user.created", payload); err != nil {
 }
 ```
 
-The pool's underlying engine is an implementation detail. Its public surface is `Pool`, `New`, `Submit`, `Close`, `Option`, `WithLogger`, `ErrPoolFull`, and `ErrPoolClosed`. Listener errors remain asynchronous and are logged through the pool's configured logger.
+The pool's underlying engine is an implementation detail. Its public surface is `Pool`, `New`, `Submit`, `Close`, `Option`, `WithLogger`, `ErrPoolFull`, and `ErrPoolClosed`. A nil emitter is rejected synchronously with `emitter.ErrNilEmitter`. A successful `Submit` means the job was accepted, and `Close` waits for all accepted jobs. Listener errors remain asynchronous and are logged through the pool's configured logger.
 
 ## Concurrency
 
 - All public methods on `*Emitter` are safe for concurrent use.
-- Each emission takes a snapshot of its listener set, so listeners may freely call `On` / `Cancel` on the same emitter without deadlocking.
+- Each emission takes one exact-and-wildcard snapshot of its listener set, so listeners may freely call `On` / `Cancel` on the same emitter without deadlocking. Those changes affect later emissions.
 - `Subscription.Cancel` and `Emitter.Close` are both idempotent.
 
 ## License

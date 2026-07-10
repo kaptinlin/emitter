@@ -14,11 +14,11 @@ task lint
 task test
 ```
 
-`task test` runs race-enabled tests for both the root module and `pool/`. `task lint` runs formatting, lint, and tidy checks across the same modules.
+`task test` runs race-enabled tests for both the root module and `pool/`. `task lint` runs lint and read-only tidy checks across the same modules.
 
 ## Style
 
-Use standard Go formatting. Run `gofmt` or `task fmt` before sending code. Keep the root module free of third-party runtime dependencies; optional async dispatch belongs in `pool/`.
+Use standard Go formatting. Run `task fix` before sending code; it formats source and updates module files. Keep the root module free of third-party runtime dependencies; optional async dispatch belongs in `pool/`.
 
 ## Bug Reports
 

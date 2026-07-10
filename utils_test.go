@@ -126,3 +126,97 @@ func TestMatchTopicPattern(t *testing.T) {
 		})
 	}
 }
+
+func TestMatchPartsAgainstOracle(t *testing.T) {
+	t.Parallel()
+
+	patterns := tokenSequences([]string{"a", "b", singleWildcard, multiWildcard}, 4)
+	subjects := tokenSequences([]string{"a", "b"}, 4)
+	for _, pattern := range patterns {
+		for _, subject := range subjects {
+			got := matchParts(pattern, subject, 0, 0)
+			want := matchPartsOracle(pattern, subject)
+			if got != want {
+				t.Fatalf("matchParts(%q, %q) = %t, want %t", pattern, subject, got, want)
+			}
+		}
+	}
+}
+
+func TestMatchPartsHandlesLargeAdversarialMiss(t *testing.T) {
+	t.Parallel()
+
+	pattern, subject := adversarialMatchInput(10_000)
+	require.False(t, matchParts(pattern, subject, 0, 0))
+}
+
+func adversarialMatchInput(size int) (pattern, subject []string) {
+	pattern = make([]string, 0, size*2+1)
+	subject = make([]string, 0, size+1)
+	for range size {
+		pattern = append(pattern, multiWildcard, "a")
+		subject = append(subject, "a")
+	}
+	pattern = append(pattern, "z")
+	subject = append(subject, "y")
+	return pattern, subject
+}
+
+func longSuffixMatchInput(size int) (pattern, subject []string) {
+	pattern = make([]string, 1, size+2)
+	pattern[0] = multiWildcard
+	for range size {
+		pattern = append(pattern, "a")
+	}
+	pattern = append(pattern, "z")
+	subject = make([]string, size*2)
+	for i := range subject {
+		subject[i] = "a"
+	}
+	subject[len(subject)-1] = "y"
+	return pattern, subject
+}
+
+func tokenSequences(tokens []string, maxLen int) [][]string {
+	capacity, levelSize := 1, 1
+	for range maxLen {
+		levelSize *= len(tokens)
+		capacity += levelSize
+	}
+	sequences := make([][]string, 1, capacity)
+	frontier := [][]string{nil}
+	for range maxLen {
+		next := make([][]string, 0, len(frontier)*len(tokens))
+		for _, prefix := range frontier {
+			for _, token := range tokens {
+				sequence := append(append([]string(nil), prefix...), token)
+				sequences = append(sequences, sequence)
+				next = append(next, sequence)
+			}
+		}
+		frontier = next
+	}
+	return sequences
+}
+
+func matchPartsOracle(pattern, subject []string) bool {
+	dp := make([][]bool, len(pattern)+1)
+	for i := range dp {
+		dp[i] = make([]bool, len(subject)+1)
+	}
+	dp[len(pattern)][len(subject)] = true
+
+	for p := len(pattern) - 1; p >= 0; p-- {
+		for s := len(subject); s >= 0; s-- {
+			switch pattern[p] {
+			case multiWildcard:
+				dp[p][s] = dp[p+1][s] || s < len(subject) && dp[p][s+1]
+			case singleWildcard:
+				dp[p][s] = s < len(subject) && dp[p+1][s+1]
+			default:
+				dp[p][s] = s < len(subject) && pattern[p] == subject[s] && dp[p+1][s+1]
+			}
+		}
+	}
+	return dp[0][0]
+}

@@ -17,10 +17,12 @@ import (
 // The zero value of Emitter is not usable; always construct via [New].
 type Emitter struct {
 	closeMu sync.Mutex // serializes On's final closed check with Close
+	// registryMu serializes listener membership changes across exact and wildcard routes.
+	// Listener callbacks always run after this lock is released.
+	registryMu sync.RWMutex
 
 	exact    sync.Map                    // string -> *bucket (exact patterns, O(1) lookup)
 	wildcard atomic.Pointer[[]wildEntry] // copy-on-write list of wildcard patterns
-	wildMu   sync.Mutex                  // serializes writes to wildcard
 
 	nextID atomic.Uint64
 	closed atomic.Bool
@@ -78,13 +80,18 @@ func (e *Emitter) On(pattern string, listener Listener, opts ...ListenerOption) 
 		filter:   o.filter,
 	}
 
-	if hasWildcard(pattern) {
-		e.ensureWildcard(pattern).add(item)
-	} else {
-		e.ensureExact(pattern).add(item)
-	}
+	e.registryMu.Lock()
+	defer e.registryMu.Unlock()
 
-	return &subscription{emitter: e, pattern: pattern, id: item.id}, nil
+	var route *bucket
+	if hasWildcard(pattern) {
+		route = e.ensureWildcard(pattern)
+	} else {
+		route = e.ensureExact(pattern)
+	}
+	route.add(item)
+
+	return &subscription{emitter: e, route: route, pattern: pattern, id: item.id}, nil
 }
 
 // Emit dispatches payload to listeners registered on a pattern that matches topic.
@@ -126,22 +133,23 @@ func (e *Emitter) Close() {
 }
 
 func (e *Emitter) matchingListeners(topic string) []dispatchItem {
+	e.registryMu.RLock()
 	var items []dispatchItem
 	if v, ok := e.exact.Load(topic); ok {
 		items = append(items, v.(*bucket).snapshot()...)
 	}
 
 	cur := e.wildcard.Load()
-	if cur == nil || len(*cur) == 0 {
-		return items
-	}
-
-	subjectParts := strings.Split(topic, ".")
-	for _, w := range *cur {
-		if matchParts(w.parts, subjectParts, 0, 0) {
-			items = append(items, w.bucket.snapshot()...)
+	if cur != nil && len(*cur) > 0 {
+		subjectParts := strings.Split(topic, ".")
+		for _, w := range *cur {
+			if matchParts(w.parts, subjectParts, 0, 0) {
+				items = append(items, w.bucket.snapshot()...)
+			}
 		}
 	}
+	e.registryMu.RUnlock()
+
 	if len(items) > 1 {
 		slices.SortStableFunc(items, func(a, b dispatchItem) int {
 			switch {
@@ -166,14 +174,13 @@ func (e *Emitter) ensureExact(pattern string) *bucket {
 		return v.(*bucket)
 	}
 	nb := newBucket()
+	nb.owner = e
+	nb.pattern = pattern
 	actual, _ := e.exact.LoadOrStore(pattern, nb)
 	return actual.(*bucket)
 }
 
 func (e *Emitter) ensureWildcard(pattern string) *bucket {
-	e.wildMu.Lock()
-	defer e.wildMu.Unlock()
-
 	cur := e.wildcard.Load()
 	if cur != nil {
 		for _, w := range *cur {
@@ -184,6 +191,9 @@ func (e *Emitter) ensureWildcard(pattern string) *bucket {
 	}
 
 	nb := newBucket()
+	nb.owner = e
+	nb.pattern = pattern
+	nb.wildcard = true
 	var prev []wildEntry
 	if cur != nil {
 		prev = *cur
@@ -198,20 +208,24 @@ func (e *Emitter) ensureWildcard(pattern string) *bucket {
 	return nb
 }
 
-func (e *Emitter) removeListener(pattern string, id uint64) {
-	if !hasWildcard(pattern) {
-		if v, ok := e.exact.Load(pattern); ok {
-			v.(*bucket).remove(id)
-		}
+func (e *Emitter) detach(route *bucket, ids ...uint64) {
+	e.registryMu.Lock()
+	defer e.registryMu.Unlock()
+
+	if !route.removeMany(ids) {
+		return
+	}
+	if !route.wildcard {
+		e.exact.CompareAndDelete(route.pattern, route)
 		return
 	}
 
-	if cur := e.wildcard.Load(); cur != nil {
-		for _, w := range *cur {
-			if w.pattern == pattern {
-				w.bucket.remove(id)
-				return
-			}
-		}
+	cur := e.wildcard.Load()
+	if cur == nil {
+		return
 	}
+	next := slices.DeleteFunc(slices.Clone(*cur), func(entry wildEntry) bool {
+		return entry.bucket == route
+	})
+	e.wildcard.Store(&next)
 }

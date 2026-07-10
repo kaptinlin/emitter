@@ -25,7 +25,12 @@ The public surface stays small because every exported symbol is a long-term prom
 ### Listener Snapshot
 
 - **Definition**: The ordered listener set captured for a single emission before listener callbacks run.
-- **Invariants**: Registering or cancelling listeners inside a listener affects later emissions, not the current snapshot. Exact and wildcard listener snapshots are merged and ordered by priority, then registration order.
+- **Invariants**: Exact and wildcard membership is captured under one registry read boundary. Registering or cancelling listeners inside a listener affects later emissions, not the current snapshot. Sorting and callbacks happen after releasing registry and route locks; the merged snapshot is ordered by priority, then registration order.
+
+### Route Lifecycle
+
+- **Definition**: One exact or wildcard pattern route owns its current listener set.
+- **Invariants**: `On`, `Subscription.Cancel`, and `Once` cleanup share the emitter-owned membership boundary. Removing the final listener removes the route. Route removal compares identity, so a stale subscription cannot remove a replacement route registered with the same pattern.
 
 ### Once Listener
 
@@ -61,10 +66,12 @@ The public surface stays small because every exported symbol is a long-term prom
 ### Pool Submission Semantics
 
 - `Submit(nil, ...)` returns `emitter.ErrNilContext`.
+- A nil emitter returns `emitter.ErrNilEmitter` before the job is accepted.
 - Already-canceled contexts return `ctx.Err()` before enqueue.
 - Live saturation returns `ErrPoolFull`.
 - Submission after `Close()` returns `ErrPoolClosed`.
 - `Close()` is idempotent and waits for accepted work.
+- Every successful `Submit` is part of the accepted set drained by `Close`, including submissions racing with shutdown.
 - Listener errors remain asynchronous and are logged through the pool's configured logger.
 
 ### Pool Logger Configuration
@@ -73,7 +80,11 @@ The public surface stays small because every exported symbol is a long-term prom
 
 ### Topic Matching
 
-`*` matches exactly one segment. `**` matches zero or more segments. Valid repeated or interior `**` patterns are part of the grammar. Matcher rewrites require benchmark evidence and must preserve table and fuzz semantics.
+`*` matches exactly one segment. `**` matches zero or more segments. Valid repeated or interior `**` patterns are part of the grammar. Matching must not recurse with input depth. Matcher rewrites require differential agreement with the independent test oracle, structured fuzz coverage, and representative benchmark evidence.
+
+### Verification
+
+`task fix` owns source formatting and module-file updates. `task verify` is a read-only gate across the root and pool modules: it detects formatting and module drift without rewriting the working tree, and dependency resolution runs in module-readonly mode.
 
 ## Forbidden
 
@@ -92,3 +103,4 @@ The public surface stays small because every exported symbol is a long-term prom
 - Public error contracts are tested with `errors.Is` or `errors.As`, not string matching.
 - Public dispatch contracts are tested through `Emitter`, not only through internal buckets.
 - README, CLAUDE/AGENTS, examples, and package docs describe the same public surface.
+- `task verify` leaves clean and pre-dirty working trees byte-for-byte unchanged.

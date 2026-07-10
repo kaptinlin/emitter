@@ -1,41 +1,35 @@
 package emitter
 
-import (
-	"strings"
-	"testing"
-)
+import "testing"
 
 func FuzzMatchTopicPattern(f *testing.F) {
-	f.Add("user.created", "user.created")
-	f.Add("user.*", "user.created")
-	f.Add("user.**", "user.a.b.c")
-	f.Add("**", "any.deep.path")
-	f.Add("a.**.z", "a.b.c.z")
-	f.Add("a.*.b", "a.x.b")
+	f.Add([]byte{4, 0, 3, 0, 1, 0, 1})
+	f.Add([]byte{1, 3})
+	f.Add([]byte{3, 0, 2, 1, 0, 1})
 
-	f.Fuzz(func(t *testing.T, pattern, subject string) {
-		// Skip inputs that violate the topic grammar — fuzzing is for the
-		// matcher, not the validator.
-		if !isValidTopicName(pattern) || !isValidTopicName(subject) {
-			return
-		}
-		// Subject must have no wildcards to be a valid emit target.
-		if strings.Contains(subject, "*") {
-			return
-		}
-
-		// Property: matchTopicPattern is reflexive when pattern == subject and both literal.
-		if pattern == subject {
-			if !matchTopicPattern(pattern, subject) {
-				t.Errorf("reflexivity broken: %q !~ %q", pattern, subject)
-			}
-		}
-
-		// Property: ** alone matches any valid subject.
-		if pattern == "**" {
-			if !matchTopicPattern(pattern, subject) {
-				t.Errorf("** failed to match %q", subject)
-			}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		pattern, subject := structuredMatchInput(data)
+		got := matchParts(pattern, subject, 0, 0)
+		want := matchPartsOracle(pattern, subject)
+		if got != want {
+			t.Fatalf("matchParts(%q, %q) = %t, want %t", pattern, subject, got, want)
 		}
 	})
+}
+
+func structuredMatchInput(data []byte) (pattern, subject []string) {
+	if len(data) == 0 {
+		return nil, nil
+	}
+	patternTokens := [...]string{"a", "b", singleWildcard, multiWildcard}
+	subjectTokens := [...]string{"a", "b"}
+	patternLen := int(data[0]) % len(data)
+	for i, value := range data[1:] {
+		if i < patternLen {
+			pattern = append(pattern, patternTokens[int(value)%len(patternTokens)])
+		} else {
+			subject = append(subject, subjectTokens[int(value)%len(subjectTokens)])
+		}
+	}
+	return pattern, subject
 }

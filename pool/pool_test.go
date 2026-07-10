@@ -2,6 +2,7 @@ package pool_test
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -161,6 +162,65 @@ func TestPoolCloseWaitsForInFlight(t *testing.T) {
 	require.Equal(t, int32(4), fired.Load())
 }
 
+func TestPoolConcurrentSubmitAndCloseDrainsAcceptedJobs(t *testing.T) {
+	const (
+		iterations = 100
+		submitters = 64
+	)
+
+	e := emitter.New()
+	defer e.Close()
+	var completed atomic.Int64
+	mustOn(t, e, "evt", func(context.Context, emitter.Event) error {
+		completed.Add(1)
+		return nil
+	})
+
+	var accepted atomic.Int64
+	unexpected := make(chan error, iterations*submitters)
+	panics := make(chan any, iterations*submitters)
+	for range iterations {
+		p := pool.New(4, submitters)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for range submitters {
+			wg.Go(func() {
+				defer func() {
+					if value := recover(); value != nil {
+						panics <- value
+					}
+				}()
+				<-start
+				err := p.Submit(t.Context(), e, "evt", nil)
+				switch {
+				case err == nil:
+					accepted.Add(1)
+				case errors.Is(err, pool.ErrPoolClosed):
+				default:
+					unexpected <- err
+				}
+			})
+		}
+		wg.Go(func() {
+			<-start
+			p.Close()
+		})
+		close(start)
+		wg.Wait()
+		p.Close()
+	}
+
+	close(unexpected)
+	for err := range unexpected {
+		t.Errorf("Submit() unexpected error: %v", err)
+	}
+	close(panics)
+	for value := range panics {
+		t.Errorf("Submit() panic: %v", value)
+	}
+	require.Equal(t, accepted.Load(), completed.Load())
+}
+
 func TestPoolSubmitRejectsNilContext(t *testing.T) {
 	t.Parallel()
 	p := pool.New(1, 1)
@@ -171,6 +231,23 @@ func TestPoolSubmitRejectsNilContext(t *testing.T) {
 
 	var ctx context.Context
 	require.ErrorIs(t, p.Submit(ctx, e, "evt", nil), emitter.ErrNilContext)
+}
+
+func TestPoolSubmitRejectsNilEmitterBeforeEnqueue(t *testing.T) {
+	t.Parallel()
+
+	records := make(chan capturedLogRecord, 1)
+	p := pool.New(1, 1, pool.WithLogger(slog.New(captureLogHandler{records: records})))
+	defer p.Close()
+
+	err := p.Submit(t.Context(), nil, "evt", nil)
+	require.ErrorIs(t, err, emitter.ErrNilEmitter)
+	p.Close()
+	select {
+	case record := <-records:
+		t.Fatalf("nil emitter produced async log record: %#v", record)
+	default:
+	}
 }
 
 func TestPoolSubmitRejectsCanceledContextBeforeEnqueue(t *testing.T) {
